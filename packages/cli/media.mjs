@@ -75,7 +75,7 @@ lowercase letters, digits and dashes, / between up to six levels, ending in the
 file's extension. Any number per file; one per email or campaign lets the request log count
 them apart. An alias never points to another file.
 
-Allowed: ${Object.keys(TYPES).join(', ')}. Files are named by their content, so uploading the
+Allowed: ${Object.keys(TYPES).join(', ')}, at most 95 MiB; no SVG or HTML. Files are named by their content, so uploading the
 same file twice gives the same URL, and a new version of something gets a new URL.`;
 
 /** @param {string} message @returns {never} */
