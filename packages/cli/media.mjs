@@ -33,7 +33,10 @@ const TYPES = {
  * @typedef {{ name: string, url: string, contentType: string, size: number, sha256: string,
  *   filename: string, alt: string, category: string, asset: string, supersedes: string, note: string,
  *   uploadedBy: string, uploadedAt: string, updatedBy: string, updatedAt: string,
+ *   aliases?: Array<{ alias: string, url: string, note: string, createdBy: string, createdAt: string }>,
  *   uses?: Array<{ page: string, title: string, url: string }> }} Item
+ * @typedef {{ alias: string, url: string, target: string, targetUrl: string, note: string,
+ *   createdBy: string, createdAt: string, retiredBy: string, retiredAt: string }} Alias
  */
 
 /** The labels: optional, for people browsing and for traceability; the name stays the content hash */
@@ -43,14 +46,21 @@ const USAGE = `Usage: ${COMMAND} <command>
 
   ls [--category <c>] [--asset <id>] [--json]
                                     files, newest first; a category includes those below it
-  upload <file> [labels] [--no-filename] [--json]
-                                    add a file; prints its public URL. --no-filename when the
-                                    local name means nothing (generated files)
+  upload <file> [labels] [--alias <alias>] [--no-filename] [--json]
+                                    add a file; prints its public URL, or with --alias the
+                                    alias's. --no-filename when the local name means nothing
   label <name> [labels]             change a file's labels; "" removes one
   info <name> [--json]              one file's details
   ui                                the address of the read-only view in the browser
+  alias <name> <alias> [--note <text>]
+                                    give a file a readable address of its own, e.g.
+                                    mejl/2026-12-julhalsning/tavlan.jpg; prints its URL
+  aliases [<name>] [--retired] [--json]
+                                    aliases, newest first: all, or one file's
+  alias rm <alias> [--force]        retire an alias: it answers 404 for good, and the address
+                                    is never reused; refused while a project file mentions it
   rm <name> [--force]               remove a file; refused while ${REFERENCED_BY.map((f) => path.basename(f)).join(', ') || 'the project'} or the
-                                    deployed site uses it, unless --force
+                                    deployed site uses it, or an alias serves it, unless --force
   whoami                            who you are signed in as
   login                             sign in again (opens the browser)
 
@@ -59,6 +69,10 @@ Labels, all optional:
   --category <c>      what it is, instead of a folder: lowercase words, / between levels (kundlogotyper)
   --asset <id>        a stable id across versions (ncc-logo); uploading with it makes the newest version
   --note <text>       source, photographer, rights
+
+Aliases: lowercase letters, digits and dashes, / between up to six levels, ending in the
+file's extension. Any number per file; one per email or campaign lets the request log count
+them apart. An alias never points to another file.
 
 Allowed: ${Object.keys(TYPES).join(', ')}. Files are named by their content, so uploading the
 same file twice gives the same URL, and a new version of something gets a new URL.`;
@@ -131,8 +145,22 @@ const show = (/** @type {Item} */ i) => [
   ...[['category', i.category], ['asset', i.asset], ['supersedes', i.supersedes], ['alt', i.alt], ['note', i.note]]
     .filter(([, v]) => v).map(([k, v]) => `  ${k}: ${v}`),
   ...(i.updatedAt ? [`  labels changed ${i.updatedAt} by ${i.updatedBy}`] : []),
+  ...(i.aliases ?? []).map((a) => `  alias: ${a.url}${a.note ? ` (${a.note})` : ''}`),
   ...(i.uses?.length ? [`  used on: ${i.uses.map((u) => u.page).join(', ')}`] : []),
 ].join('\n');
+const showAlias = (/** @type {Alias} */ a) => [
+  a.url,
+  `  ${a.target}, by ${a.createdBy} at ${a.createdAt}${a.note ? `: ${a.note}` : ''}`,
+  ...(a.retiredAt ? [`  retired ${a.retiredAt} by ${a.retiredBy}`] : []),
+].join('\n');
+
+/** @param {string} name @param {string} alias @param {string | undefined} note @returns {Promise<{ alias: Alias, created: boolean }>} */
+async function makeAlias(name, alias, note) {
+  const res = await api('POST', '/api/v1/aliases', {
+    body: JSON.stringify({ alias, target: name, ...(note ? { note } : {}) }), headers: { 'content-type': 'application/json' },
+  });
+  return { alias: /** @type {Alias} */ (await expectOk(res)), created: res.status === 201 };
+}
 
 /** The label options given, removed from args; "" kept, since it removes a label */
 function labels(/** @type {string[]} */ args) {
@@ -180,6 +208,7 @@ async function main(argv) {
       return;
     }
     case 'upload': {
+      const alias = option(args, '--alias');
       const given = Object.fromEntries(Object.entries(labels(args)).filter(([, v]) => v !== ''));
       const noFilename = flag(args, '--no-filename');
       const [file] = args;
@@ -193,8 +222,10 @@ async function main(argv) {
       const q = new URLSearchParams({ sha256, ...(noFilename ? {} : { filename: path.basename(full) }), ...given });
       const res = await api('PUT', `/api/v1/media?${q}`, { body, headers: { 'content-type': type, 'content-length': String(body.length) } });
       const item = /** @type {Item} */ (await expectOk(res));
-      if (json) return console.log(JSON.stringify({ ...item, alreadyInLibrary: res.status === 200 }, null, 2));
-      console.log(item.url);
+      const made = alias ? await makeAlias(item.name, alias, undefined) : null;
+      if (json) return console.log(JSON.stringify({ ...item, alreadyInLibrary: res.status === 200, ...(made ? { alias: made.alias } : {}) }, null, 2));
+      console.log(made ? made.alias.url : item.url);
+      if (made) console.error(`${made.created ? 'Alias of' : 'Already an alias of'} ${item.url}`);
       if (res.status === 200) console.error(`Already in the library${Object.keys(given).length ? `; labels unchanged, use: ${COMMAND} label ${item.name} …` : '.'}`);
       else console.error(`Uploaded ${size(item.size)} as ${item.uploadedBy}${item.supersedes ? `, the newest version of ${item.asset} (was ${item.supersedes})` : ''}.`);
       return;
@@ -207,6 +238,34 @@ async function main(argv) {
         body: JSON.stringify(changes), headers: { 'content-type': 'application/json' },
       })));
       return console.log(json ? JSON.stringify(item, null, 2) : show(item));
+    }
+    case 'alias': {
+      if (args[0] === 'rm') {
+        const force = flag(args, '--force');
+        const [, alias] = args;
+        if (!alias) fail(USAGE);
+        const user = REFERENCED_BY.find((f) => existsSync(f) && readFileSync(f, 'utf8').includes(alias));
+        if (!force && user) fail(`${path.relative(CWD, user)} still uses ${alias}; remove it there first, or pass --force.`);
+        const retired = /** @type {Alias} */ (await expectOk(await api('DELETE', `/api/v1/aliases?${new URLSearchParams({ alias })}`)));
+        if (json) return console.log(JSON.stringify(retired, null, 2));
+        return console.error(`Retired ${retired.url}: it answers 404 from now on, and the address is never reused.`);
+      }
+      const note = option(args, '--note');
+      const [name, alias] = args;
+      if (!name || !alias) fail(USAGE);
+      const made = await makeAlias(name, alias, note);
+      if (json) return console.log(JSON.stringify({ ...made.alias, created: made.created }, null, 2));
+      console.log(made.alias.url);
+      return console.error(made.created ? `Alias of ${made.alias.targetUrl}` : `Already an alias of ${made.alias.targetUrl}; unchanged.`);
+    }
+    case 'aliases': {
+      const retired = flag(args, '--retired');
+      const [name] = args;
+      const q = new URLSearchParams({ ...(name ? { target: name } : {}), ...(retired ? { retired: 'true' } : {}) });
+      const { items } = /** @type {{ items: Alias[] }} */ (await expectOk(await api('GET', `/api/v1/aliases?${q}`)));
+      if (json) return console.log(JSON.stringify({ items }, null, 2));
+      for (const a of items) console.log(showAlias(a));
+      return console.log(`${items.length} alias(es)`);
     }
     case 'ui':
       return console.log(`${ADMIN_URL}/`);

@@ -143,8 +143,33 @@ async function main() {
   assert.ok(page.includes('Versions of e2e-clip') && page.includes(`/files/${v2.name}`));
   assert.equal((await fetch(`${admin}/`)).status, 401);
   console.log('labels: label, versions, filters and UI as expected');
+
+  // Aliases, with real R2: write-once through If-None-Match: *, which the fake can only imitate
+  const aliasUrl = (await media('alias', uploaded.name, 'mejl/2026-12-e2e/klipp.mp4', '--note', 'e2e')).trim();
+  assert.equal(aliasUrl, `${pub}/mejl/2026-12-e2e/klipp.mp4`);
+  const again = JSON.parse(await media('alias', uploaded.name, 'mejl/2026-12-e2e/klipp.mp4', '--json'));
+  assert.equal(again.created, false, 'the same alias again changes nothing');
+  await assert.rejects(media('alias', v2.name, 'mejl/2026-12-e2e/klipp.mp4'), /409 taken/);
+  const viaUpload = JSON.parse(await media('upload', v2file, '--alias', 'mejl/2026-12-e2e/v2.mp4', '--json'));
+  assert.equal(viaUpload.alias.url, `${pub}/mejl/2026-12-e2e/v2.mp4`);
+  await media('alias', v2.name, 'mejl/2026-12-e2e/retired.mp4');
+  await media('alias', 'rm', 'mejl/2026-12-e2e/retired.mp4');
+  await assert.rejects(media('alias', v2.name, 'mejl/2026-12-e2e/retired.mp4'), /409 retired/);
+  assert.deepEqual(JSON.parse(await media('info', uploaded.name, '--json')).aliases.map((a: { alias: string }) => a.alias), ['mejl/2026-12-e2e/klipp.mp4']);
+  assert.equal(JSON.parse(await media('ls', '--json')).items.length, 2, 'aliases are not files');
+  assert.equal(JSON.parse(await media('aliases', '--retired', '--json')).items.length, 3);
+  const aliasesUi = await fetch(`${admin}/aliases`, { headers: { 'cf-access-jwt-assertion': token } });
+  assert.ok((await aliasesUi.text()).includes(aliasUrl));
+  console.log('aliases: create, idempotent, taken, upload --alias, retire for good, listed');
   await stop(running);
   running = await startPublic();
+  const viaAlias = await fetch(aliasUrl);
+  assert.equal(viaAlias.status, 200);
+  assert.equal(viaAlias.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+  assert.deepEqual(Buffer.from(await viaAlias.arrayBuffer()), bytes);
+  assert.equal((await fetch(aliasUrl, { headers: { range: 'bytes=100-199' } })).status, 206);
+  assert.equal((await fetch(`${pub}/mejl/2026-12-e2e/retired.mp4`)).status, 404);
+  console.log('public: aliases served, retired one 404');
   // The label change kept the bytes the public Worker serves
   assert.deepEqual(Buffer.from(await (await fetch(uploaded.url)).arrayBuffer()), bytes);
 
@@ -166,7 +191,8 @@ async function main() {
   writeFileSync(path.join(persist, 'page.html'), `<video src="${uploaded.url}">`);
   await assert.rejects(media('rm', uploaded.name), /page.html still uses/);
   await media('rm', uploaded.name, '--force');
-  await media('rm', v2.name);
+  await assert.rejects(media('rm', v2.name), /409 aliased/);
+  await media('rm', v2.name, '--force');
   assert.equal((await fetch(`${admin}/api/v1/me`)).status, 401);
   assert.equal((await fetch(`${admin}/api/v1/media/${uploaded.name}`, { headers: { 'cf-access-jwt-assertion': token } })).status, 404);
   await stop(running);

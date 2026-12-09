@@ -3,6 +3,7 @@
 // goes through hono/html's escaping template - file names, alt texts and notes are user input.
 import { html } from 'hono/html';
 import type { HtmlEscapedString } from 'hono/utils/html';
+import type { AliasItem } from './alias.ts';
 import type { MediaItem } from './media.ts';
 import type { Filter } from './library.ts';
 import type { Usage } from './usage.ts';
@@ -25,7 +26,7 @@ function page(title: string, email: string, body: Html): Html {
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title></head>
 <body>
-<p><a href="/">Media library</a> · signed in as ${email} · read-only; change files with the CLI (<code>media-library</code>) · <a href="/api/v1/openapi.json">API</a></p>
+<p><a href="/">Media library</a> · <a href="/aliases">Aliases</a> · signed in as ${email} · read-only; change files with the CLI (<code>media-library</code>) · <a href="/api/v1/openapi.json">API</a></p>
 <hr>
 ${body}
 </body>
@@ -107,6 +108,10 @@ ${i.uses?.length ? html`
 <h2>Known uses</h2>
 ${usageNote(usage)}
 <ul>${i.uses.map((u) => html`<li><a href="${u.url}">${u.page}</a> ${u.title}</li>`)}</ul>` : ''}
+<h2>Aliases</h2>
+${i.aliases.length ? html`<p>Readable addresses of this file; each serves the same bytes. Use one per email or campaign to count them apart.</p>
+<ul>${i.aliases.map((a) => html`<li><a href="${a.url}">${a.url}</a> · ${day(a.createdAt)} · ${a.createdBy}${a.note ? html` · ${a.note}` : ''}</li>`)}</ul>` : html`<p>None.</p>`}
+<pre>media-library alias ${i.name} &lt;path/to/name&gt;.${i.name.slice(i.name.lastIndexOf('.') + 1)} --note "…"</pre>
 ${versions.length ? html`
 <h2>Versions of ${i.asset}</h2>
 <p>Newest first; the newest is the one pages should use.</p>
@@ -114,4 +119,28 @@ ${versions.length ? html`
 <h2>Change labels</h2>
 <pre>media-library label ${i.name} --category &lt;category&gt; --asset &lt;asset-id&gt; --alt "…" --note "…"
 media-library upload &lt;new file&gt; --asset ${i.asset || html`&lt;asset-id&gt;`}   (a new version)</pre>`);
+}
+
+export function aliasesPage(aliases: AliasItem[], email: string): Html {
+  const live = aliases.filter((a) => !a.retiredAt);
+  return page('Aliases', email, html`
+<h1>Aliases</h1>
+<p>Readable, permanent addresses for files; any number per file. ${live.length} live, ${aliases.length - live.length} retired (they answer 404, and the address is never reused).</p>
+<table border="1" cellpadding="4">
+<thead><tr><th>Preview</th><th>Address</th><th>File</th><th>Note</th><th>Made</th><th>By</th><th>Retired</th></tr></thead>
+<tbody>
+${aliases.map((a) => html`<tr>
+<td>${!a.retiredAt && /\.(jpg|png|webp|avif|gif)$/.test(a.alias) ? html`<img src="${a.url}" alt="" width="80" loading="lazy">` : ""}</td>
+<td>${a.retiredAt ? a.url : html`<a href="${a.url}">${a.url}</a>`}</td>
+<td><a href="/files/${a.target}">${a.target}</a></td>
+<td>${a.note}</td>
+<td>${day(a.createdAt)}</td>
+<td>${a.createdBy}</td>
+<td>${a.retiredAt ? `${day(a.retiredAt)} by ${a.retiredBy}` : ''}</td>
+</tr>`)}
+</tbody>
+</table>
+<pre>media-library alias &lt;file name&gt; &lt;path/to/name.ext&gt; --note "…"
+media-library upload &lt;file&gt; --alias &lt;path/to/name.ext&gt;
+media-library alias rm &lt;path/to/name.ext&gt;</pre>`);
 }

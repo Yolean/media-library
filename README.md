@@ -12,15 +12,15 @@ Cloudflare account, from the packages here.
 | Package | What |
 |---|---|
 | [`packages/worker`](packages/worker) `@yolean/media-library-worker` | `./public` and `./admin`: the two Workers, Hono with `@hono/zod-openapi` |
-| [`packages/cli`](packages/cli) `@yolean/media-library-cli` | `media-library`: ls, upload, label, info, rm, ui, whoami, through `cloudflared` |
+| [`packages/cli`](packages/cli) `@yolean/media-library-cli` | `media-library`: ls, upload, label, info, alias, aliases, rm, ui, whoami, through `cloudflared` |
 | [`packages/e2e`](packages/e2e) (private) | the example deployment, its EU storage test, and the end-to-end test |
 
 ## How it works
 
 | Worker | Serves | Login |
 |---|---|---|
-| public (e.g. `media`) | `GET`/`HEAD /<name>`, with Range and If-None-Match; `/openapi.json` | none |
-| admin (e.g. `media-admin`) | the API: `/api/v1/me`, `/api/v1/media` (list with filters, upload), `/api/v1/media/{name}` (get, label, delete), `/api/v1/openapi.json`; the read-only view: `/` and `/files/{name}` | Cloudflare Access |
+| public (e.g. `media`) | `GET`/`HEAD /<name>` and `/<alias>`, with Range and If-None-Match; `/openapi.json`; one log line per request | none |
+| admin (e.g. `media-admin`) | the API: `/api/v1/me`, `/api/v1/media` (list with filters, upload), `/api/v1/media/{name}` (get, label, delete), `/api/v1/aliases` (list, create, retire), `/api/v1/openapi.json`; the read-only view: `/`, `/files/{name}` and `/aliases` | Cloudflare Access |
 
 - **Names come from content**: the first 20 hex of the file's sha256 and the extension for
   its type (`3fab80933e4cbe1806e0.mp4`). A file is never replaced, so it is served with
@@ -72,9 +72,83 @@ media-library ls --asset ncc-logo                                  # newest firs
 
 The newest version is the one pages should use; older versions stay until someone removes
 them, so pages that still use them keep working. R2 has no metadata-only update, so a label
-change writes the same bytes back, checked against their sha256 and only if the object is
-unchanged since it was read (otherwise 409). Labels are limited by R2's 2,048 bytes of custom
+change writes the same bytes back, checked against their sha256 and on the condition that the
+etag is the one read; since a label change keeps the etag, that condition only catches a
+replaced or removed file, not a simultaneous label change (Limits). Labels are limited by R2's 2,048 bytes of custom
 metadata per object; the API refuses more.
+
+## Aliases
+
+A file's name is its content hash, which is right for a website's markup but not for an
+address people see, such as an image in an email. An **alias** is a readable address for a
+file, `https://media.example.com/mejl/2026-12-julhalsning/tavlan.jpg`, served with the same
+bytes, headers and caching as the file's name. A file can have any number, so each email,
+campaign or partner can get its own address and the request log (below) can count them apart,
+while the file is stored once.
+
+```
+media-library alias 3fab80933e4cbe1806e0.jpg mejl/2026-12-julhalsning/tavlan.jpg --note "Julhälsning"
+media-library upload tavlan.jpg --alias mejl/2026-12-julhalsning/tavlan.jpg     # both at once
+media-library aliases [<name>]                                                    # newest first
+media-library alias rm mejl/2026-12-julhalsning/tavlan.jpg                        # retire it
+```
+
+- **Form**: lowercase letters, digits and dashes, `/` between up to six levels, at most 200
+  characters, ending in the file's own extension; never something that looks like a file name.
+  No query strings and nothing per recipient: an address per email or campaign looks like what
+  it is, an image, not like tracking. Which levels to use is the project's convention (for
+  example `mejl/<yyyy-mm>-<campaign>/<name>.<ext>`).
+- **Permanent**: an alias is written once and never points to another file. R2 refuses a
+  second write to its key (`If-None-Match: *`), so two people can't claim one address at once;
+  asking again for the same alias of the same file changes nothing. That is what lets the public
+  Worker cache aliases as `immutable`, and an email sent today shows the same image for as long
+  as the file exists.
+- **Retiring** (`alias rm`) makes an alias answer 404 and keeps its record, with who retired it
+  and when, so the address is never given to another file. Browsers and mail proxies may keep
+  showing a cached copy for up to a year. The CLI refuses while a file in `MEDIA_REFERENCED_BY`
+  mentions the alias.
+- **Removing a file** is refused while a live alias serves it (`rm --force` removes it anyway; its
+  aliases then answer 404 until the same file is uploaded again). Emails are never in a site's
+  usage index, so this is what protects them.
+- **Storage**: an empty object per alias under `alias/` in the same bucket, its target, note and
+  who made it in `customMetadata`. Listing files leaves `alias/` out. Serving an alias costs one
+  extra R2 read (`head`) per request.
+
+The API lists each file's live aliases in `aliases`, the view shows them on the file's page
+and all of them at `/aliases`.
+
+## The request log
+
+The public Worker writes one line per request with `console.log`, as an object, so Workers
+Logs indexes its fields (`observability` in `wrangler.jsonc`):
+
+```json
+{ "msg": "media request", "method": "GET", "host": "media.yolean.com",
+  "path": "/mejl/2026-12-julhalsning/tavlan.jpg", "alias": "mejl/2026-12-julhalsning/tavlan.jpg",
+  "name": "3fab80933e4cbe1806e0.jpg", "status": 200, "bytes": 48213, "range": false,
+  "country": "SE", "referer": "mail.google.com", "agent": "gmail-proxy" }
+```
+
+`path` is the address as requested, `alias` the alias when it is one, `name` the file served
+(absent on a 404). Counting by `alias` gives each email or campaign, by `name` each file over
+all its addresses, by `host` each domain. `agent` is a coarse class: `gmail-proxy`,
+`yahoo-proxy`, `outlook`, `automated` (crawlers, link previews, scripts), `browser`, `other`,
+`none`.
+
+- **Nothing personal**: no IP address, no full User-Agent, no query string, only the host of a
+  Referer. Nothing in a line tells one recipient from another, and addresses are per email or
+  campaign, never per person; a per-recipient address would make an image a tracking pixel.
+  Cloudflare's own invocation logs, which Workers Logs also keeps unless
+  `observability.logs.invocation_logs` is `false`, carry more of the request than this line.
+- **What the numbers mean**: how often an address was fetched, not how many people opened a
+  message. Gmail and Yahoo fetch through proxies that cache (more so with immutable caching),
+  Apple Mail Privacy Protection fetches every image when a message arrives, and many Outlook
+  installations load no images at all. Within one campaign, and between campaigns of the same
+  kind, the counts are comparable.
+- **Reading it**: Workers & Pages → the public Worker → Observability, filtered on
+  `msg = media request` and grouped by `alias`, `name` or `host`. Workers Logs keeps 7 days on
+  Workers Paid (3 on Free). To keep them longer, Workers Logpush (`"logpush": true` and a job for
+  the `workers_trace_events` dataset) can deliver them to an R2 bucket in the EU jurisdiction.
 
 ## Known uses
 
@@ -130,10 +204,13 @@ release notes hash the binary inside the `.tgz`, not the `.tgz`). Elsewhere it u
 
 ```
 media-library ls [--category <c>] [--asset <id>] [--json]    newest first, with labels and who uploaded
-media-library upload <file> [labels] [--no-filename] [--json]   prints the public URL
+media-library upload <file> [labels] [--alias <alias>] [--no-filename] [--json]   prints the public URL
 media-library label <name> [labels]                           "" removes a label
 media-library info <name> [--json]
-media-library rm <name> [--force]                 refused while a project file or the deployed site uses it
+media-library alias <name> <alias> [--note <text>]   a readable, permanent address; prints its URL
+media-library aliases [<name>] [--retired] [--json]
+media-library alias rm <alias> [--force]          retire it: 404 for good; refused while a project file mentions it
+media-library rm <name> [--force]                 refused while a project file, the deployed site or an alias uses it
 media-library ui                                  the read-only view's address
 media-library whoami
 media-library login
@@ -145,8 +222,8 @@ labels: --alt <text> --category <c> --asset <id> --note <text>
 
 1. Dependencies, pinned to a tag (no npm registry involved; the repository is public):
    ```bash
-   pnpm add 'github:Yolean/media-library#v0.3.0&path:/packages/worker'
-   pnpm add -D 'github:Yolean/media-library#v0.3.0&path:/packages/cli'
+   pnpm add 'github:Yolean/media-library#v0.4.0&path:/packages/worker'
+   pnpm add -D 'github:Yolean/media-library#v0.4.0&path:/packages/cli'
    ```
 2. Two entry files:
    ```ts
@@ -213,7 +290,10 @@ is and copy its URL, which a read-only page does without any of that surface.
 ## Limits
 
 - No undo: `rm` deletes the object (R2 has no versioning). It is refused while a file listed
-  in `MEDIA_REFERENCED_BY` mentions it, or the deployed site's usage index lists it.
+  in `MEDIA_REFERENCED_BY` mentions it, the deployed site's usage index lists it, or a live
+  alias serves it.
+- Label changes are not protected against a simultaneous one: the write is conditional on the
+  etag, but R2's etag is the body's MD5, which a label change keeps, so the later write wins.
 - Listing reads at most 5,000 objects (it says when it stopped); the view and asset uploads
   list the whole library each time, which is fine at a website's scale.
 - Two uploads to the same asset at the same moment can both name the same previous version
