@@ -96,7 +96,7 @@ describe('who may call', () => {
     assert.equal(res.status, 200);
     const doc = (await res.json()) as { paths: Record<string, Record<string, { operationId: string }>> };
     const ops = Object.values(doc.paths).flatMap((p) => Object.values(p).map((o) => o.operationId)).sort();
-    assert.deepEqual(ops, ['deleteMedia', 'getMe', 'getMedia', 'labelMedia', 'listMedia', 'uploadMedia']);
+    assert.deepEqual(ops, ['createAlias', 'deleteMedia', 'getMe', 'getMedia', 'labelMedia', 'listAliases', 'listMedia', 'retireAlias', 'uploadMedia']);
   });
 });
 
@@ -322,5 +322,111 @@ describe('known uses, from the site\'s build', () => {
     assert.equal('uses' in item, false);
     assert.ok(!(await (await call('/')).text()).includes('Used on'));
     assert.equal((await call(`/api/v1/media/${nameOf(bytes(5))}`, { method: 'DELETE' })).status, 204);
+  });
+});
+
+describe('aliases', () => {
+  type Alias = { alias: string; url: string; target: string; targetUrl: string; note: string; createdBy: string; createdAt: string; retiredBy: string; retiredAt: string };
+  const json = { 'content-type': 'application/json' };
+  const make = (call: Awaited<ReturnType<typeof setup>>['call'], body: Record<string, string>, as?: string) =>
+    call('/api/v1/aliases', { method: 'POST', headers: json, body: JSON.stringify(body), ...(as ? { as } : {}) });
+
+  it('gives a file readable addresses of its own, any number of them, and records who made each', async () => {
+    const { upload, call } = await setup();
+    await upload(bytes(1));
+    const target = nameOf(bytes(1));
+    const res = await make(call, { alias: 'mejl/2026-12-julhalsning/tavlan.png', target, note: 'Julhälsning till kunder' });
+    assert.equal(res.status, 201);
+    const a = (await res.json()) as Alias;
+    assert.deepEqual(
+      [a.alias, a.url, a.target, a.targetUrl, a.note, a.createdBy, a.retiredAt],
+      ['mejl/2026-12-julhalsning/tavlan.png', 'https://media.example/a/mejl/2026-12-julhalsning/tavlan.png', target, `https://media.example/${target}`, 'Julhälsning till kunder', 'erica@yolean.com', ''],
+    );
+    assert.equal((await make(call, { alias: 'nyhetsbrev/2027-01/tavlan.png', target })).status, 201);
+    assert.equal((await make(call, { alias: 'tavlan.png', target })).status, 201, 'one level is enough');
+
+    const item = (await (await call(`/api/v1/media/${target}`)).json()) as { aliases: Array<{ alias: string; url: string }> };
+    assert.deepEqual(item.aliases.map((x) => x.alias).sort(), ['mejl/2026-12-julhalsning/tavlan.png', 'nyhetsbrev/2027-01/tavlan.png', 'tavlan.png']);
+    const list = (await (await call('/api/v1/media')).json()) as { items: Array<{ name: string; aliases: unknown[] }> };
+    assert.deepEqual(list.items.map((i) => [i.name, i.aliases.length]), [[target, 3]], 'aliases are not files');
+    const aliases = (await (await call(`/api/v1/aliases?target=${target}`)).json()) as { items: Alias[] };
+    assert.equal(aliases.items.length, 3);
+  });
+
+  it('never points an alias anywhere else: the same request again changes nothing, another file is refused', async () => {
+    const { upload, call, token } = await setup();
+    await upload(bytes(1));
+    await upload(bytes(2));
+    const body = { alias: 'mejl/logo.png', target: nameOf(bytes(1)) };
+    assert.equal((await make(call, body)).status, 201);
+    // Someone else asking for the same alias of the same file gets it as it is
+    const same = await make(call, body, await token({ email: 'staffan@yolean.com' }));
+    assert.equal(same.status, 200);
+    assert.equal(((await same.json()) as Alias).createdBy, 'erica@yolean.com');
+    const other = await make(call, { alias: 'mejl/logo.png', target: nameOf(bytes(2)) });
+    assert.equal(other.status, 409);
+    assert.match(((await other.json()) as { message: string }).message, /never changes/);
+  });
+
+  it('refuses an alias that is not readable, looks like a file name, or has another extension', async () => {
+    const { upload, call } = await setup();
+    await upload(bytes(1));
+    const target = nameOf(bytes(1));
+    for (const alias of ['Mejl/tavlan.png', 'mejl//tavlan.png', '/mejl/tavlan.png', 'mejl/tavlan', 'mejl/tävlan.png', 'mejl/tav lan.png',
+      'mejl/../tavlan.png', 'mejl/-tavlan.png', 'mejl/tavlan.html', 'mejl/tavlan.svg', '0123456789abcdef0123.png', 'a/b/c/d/e/f/g.png', 'a/mejl/tavlan.png', `${'a'.repeat(200)}.png`]) {
+      assert.equal((await make(call, { alias, target })).status, 400, alias);
+    }
+    const ext = await make(call, { alias: 'mejl/tavlan.jpg', target });
+    assert.equal(ext.status, 400);
+    assert.equal(((await ext.json()) as { error: string }).error, 'extension-mismatch');
+    assert.equal((await make(call, { alias: 'mejl/tavlan.png', target: nameOf(bytes(9)) })).status, 404, 'no such file');
+    assert.equal((await make(call, { alias: 'mejl/tavlan.png', target }, 'not-a-token')).status, 401);
+  });
+
+  it('retires an alias for good: listed as retired, and its address is never given out again', async () => {
+    const { upload, call } = await setup();
+    await upload(bytes(1));
+    const target = nameOf(bytes(1));
+    await make(call, { alias: 'mejl/fel.png', target });
+    const retired = await call('/api/v1/aliases?alias=mejl/fel.png', { method: 'DELETE' });
+    assert.equal(retired.status, 200);
+    const r = (await retired.json()) as Alias;
+    assert.equal(r.retiredBy, 'erica@yolean.com');
+    assert.ok(r.retiredAt);
+    assert.equal((await call('/api/v1/aliases?alias=mejl/fel.png', { method: 'DELETE' })).status, 200, 'retiring again changes nothing');
+    assert.equal((await call('/api/v1/aliases?alias=mejl/inget.png', { method: 'DELETE' })).status, 404);
+
+    const reuse = await make(call, { alias: 'mejl/fel.png', target });
+    assert.equal(reuse.status, 409);
+    assert.equal(((await reuse.json()) as { error: string }).error, 'retired');
+    assert.deepEqual(((await (await call('/api/v1/aliases')).json()) as { items: Alias[] }).items, []);
+    assert.equal(((await (await call('/api/v1/aliases?retired=true')).json()) as { items: Alias[] }).items.length, 1);
+    assert.deepEqual(((await (await call(`/api/v1/media/${target}`)).json()) as { aliases: unknown[] }).aliases, []);
+  });
+
+  it('refuses to remove a file an alias serves, unless forced', async () => {
+    const { upload, call } = await setup();
+    await upload(bytes(1));
+    const target = nameOf(bytes(1));
+    await make(call, { alias: 'mejl/tavlan.png', target });
+    const refused = await call(`/api/v1/media/${target}`, { method: 'DELETE' });
+    assert.equal(refused.status, 409);
+    assert.match(((await refused.json()) as { message: string }).message, /mejl\/tavlan\.png/);
+    assert.equal((await call(`/api/v1/media/${target}?force=true`, { method: 'DELETE' })).status, 204);
+  });
+
+  it('shows aliases in the view, escaped, with the same login', async () => {
+    const { upload, call } = await setup();
+    await upload(bytes(1));
+    const target = nameOf(bytes(1));
+    await make(call, { alias: 'mejl/tavlan.png', target, note: '<script>alert(1)</script>' });
+    const page = await call('/aliases');
+    assert.equal(page.status, 200);
+    const text = await page.text();
+    assert.ok(text.includes('https://media.example/a/mejl/tavlan.png') && text.includes(`/files/${target}`));
+    assert.ok(!text.includes('<script>alert') && text.includes('&lt;script&gt;'));
+    const file = await (await call(`/files/${target}`)).text();
+    assert.ok(file.includes('<h2>Aliases</h2>') && file.includes('href="https://media.example/a/mejl/tavlan.png"'));
+    assert.equal((await call('/aliases', { as: null })).status, 401);
   });
 });

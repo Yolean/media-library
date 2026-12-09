@@ -4,12 +4,15 @@
 import { createRoute, OpenAPIHono, z } from '@hono/zod-openapi';
 import type { JWTVerifyGetKey } from 'jose';
 import { AccessError, accessEmail, accessJwks, accessToken, parseAllow } from './access.ts';
+import {
+  ALIAS_PREFIX, AliasItem, AliasNote, AliasPath, type AliasItem as AliasRecord, aliasOf, extOf, listAliases, liveAliasesByTarget,
+} from './alias.ts';
 import { MAX_LIST, listLibrary, matches, versionsOf } from './library.ts';
 import {
   Alt, AssetId, type Bindings, Category, type ContentType, LABELS, type Labels, MAX_METADATA_BYTES, MAX_UPLOAD_BYTES,
   MediaItem, MediaName, NAME, Note, Sha256, TYPES, itemOf, metadataBytes, nameFor, storedMetadata,
 } from './media.ts';
-import { filePage, listPage, uiCsp } from './ui.ts';
+import { aliasesPage, filePage, listPage, uiCsp } from './ui.ts';
 import { type Usage, readUsage, usesOf } from './usage.ts';
 
 const Filter = z.object({
@@ -139,17 +142,75 @@ const deleteRoute = createRoute({
   method: 'delete',
   path: '/api/v1/media/{name}',
   summary: 'Remove a file. Pages that still use it break, and there is no undo.',
-  description: 'Refused while the deployed site\'s build uses the file, or when that cannot be checked, unless force is set.',
+  description: 'Refused while the deployed site\'s build uses the file, or when that cannot be checked, or while an alias '
+    + 'serves it, unless force is set. Its aliases then answer 404 until the same file is uploaded again.',
   security,
   request: {
     params: z.object({ name: MediaName }),
-    query: z.object({ force: z.enum(['true', 'false']).optional().describe('Remove even if the deployed site uses it') }),
+    query: z.object({ force: z.enum(['true', 'false']).optional().describe('Remove even if the deployed site or an alias uses it') }),
   },
   responses: {
     204: { description: 'Removed' },
     404: error('No such file'),
-    409: error('The deployed site uses it'),
+    409: error('The deployed site uses it, or an alias serves it'),
     503: error('Whether the deployed site uses it could not be checked'),
+    ...unauthenticated,
+  },
+});
+
+const aliasListRoute = createRoute({
+  operationId: 'listAliases',
+  method: 'get',
+  path: '/api/v1/aliases',
+  summary: 'Every alias, newest first',
+  security,
+  request: {
+    query: z.object({
+      target: MediaName.optional().describe('Only the aliases of this file'),
+      retired: z.enum(['true', 'false']).optional().describe('Include retired aliases'),
+    }),
+  },
+  responses: {
+    200: { description: 'The aliases', content: { 'application/json': { schema: z.object({ items: z.array(AliasItem) }).openapi('AliasList') } } },
+    ...unauthenticated,
+  },
+});
+
+const aliasCreateRoute = createRoute({
+  operationId: 'createAlias',
+  method: 'post',
+  path: '/api/v1/aliases',
+  summary: 'Give a file a readable address of its own. An alias is permanent: it never points to another file.',
+  description: 'The alias ends in the file\'s extension. Making the same alias for the same file again changes nothing.',
+  security,
+  request: {
+    body: {
+      required: true,
+      content: { 'application/json': { schema: z.object({ alias: AliasPath, target: MediaName, note: AliasNote.optional() }).openapi('NewAlias') } },
+    },
+  },
+  responses: {
+    201: { description: 'Made', content: { 'application/json': { schema: AliasItem } } },
+    200: { description: 'Already this file\'s alias; unchanged', content: { 'application/json': { schema: AliasItem } } },
+    400: error('The alias does not end in the file\'s extension'),
+    404: error('No such file'),
+    409: error('The alias belongs to another file, or was retired; an address is never reused'),
+    ...unauthenticated,
+  },
+});
+
+const aliasRetireRoute = createRoute({
+  operationId: 'retireAlias',
+  method: 'delete',
+  path: '/api/v1/aliases',
+  summary: 'Retire an alias: it answers 404 from now on, and the address is never given to another file',
+  description: 'Emails and pages that use it lose the image, and browsers and mail proxies may keep showing a cached '
+    + 'copy for up to a year. Retiring a retired alias changes nothing.',
+  security,
+  request: { query: z.object({ alias: AliasPath }) },
+  responses: {
+    200: { description: 'Retired', content: { 'application/json': { schema: AliasItem } } },
+    404: error('No such alias'),
     ...unauthenticated,
   },
 });
@@ -163,6 +224,19 @@ type Env = { Bindings: Bindings; Variables: { email: string } };
 
 const withUses = (usage: Usage) => (item: MediaItem): MediaItem =>
   (usage.state === 'none' ? item : { ...item, uses: usesOf(usage, item.name) });
+const withAliases = (aliases: AliasRecord[]) => {
+  const byTarget = liveAliasesByTarget(aliases);
+  return (item: MediaItem): MediaItem => ({
+    ...item,
+    aliases: (byTarget.get(item.name) ?? []).map(({ alias, url, note, createdBy, createdAt }) => ({ alias, url, note, createdBy, createdAt })),
+  });
+};
+/** Uses and aliases: what the API and the view add to a stored file */
+const decorate = (usage: Usage, aliases: AliasRecord[]) => {
+  const u = withUses(usage);
+  const a = withAliases(aliases);
+  return (item: MediaItem) => a(u(item));
+};
 const usageInfo = (usage: Usage) =>
   (usage.state === 'ok' ? { site: usage.index.site, revision: usage.index.revision, builtAt: usage.index.builtAt } : null);
 
@@ -207,14 +281,18 @@ export function createAdminApp(deps: Partial<AdminDeps> = {}) {
 
   app.openapi(listRoute, async (c) => {
     const filter = c.req.valid('query');
-    const [{ items, truncated }, usage] = await Promise.all([listLibrary(c.env.MEDIA, c.env.PUBLIC_BASE_URL), readUsage(c.env)]);
-    return c.json({ items: items.filter((i) => matches(i, filter)).map(withUses(usage)), truncated, usage: usageInfo(usage) }, 200);
+    const [{ items, truncated }, usage, aliases] = await Promise.all([
+      listLibrary(c.env.MEDIA, c.env.PUBLIC_BASE_URL), readUsage(c.env), listAliases(c.env.MEDIA, c.env.PUBLIC_BASE_URL),
+    ]);
+    return c.json({ items: items.filter((i) => matches(i, filter)).map(decorate(usage, aliases)), truncated, usage: usageInfo(usage) }, 200);
   });
 
   app.openapi(getRoute, async (c) => {
-    const object = await c.env.MEDIA.head(c.req.valid('param').name);
+    const [object, usage, aliases] = await Promise.all([
+      c.env.MEDIA.head(c.req.valid('param').name), readUsage(c.env), listAliases(c.env.MEDIA, c.env.PUBLIC_BASE_URL),
+    ]);
     if (!object) return c.json({ error: 'not-found' }, 404);
-    return c.json(withUses(await readUsage(c.env))(itemOf(object, c.env.PUBLIC_BASE_URL)), 200);
+    return c.json(decorate(usage, aliases)(itemOf(object, c.env.PUBLIC_BASE_URL)), 200);
   });
 
   app.openapi(uploadRoute, async (c) => {
@@ -231,7 +309,7 @@ export function createAdminApp(deps: Partial<AdminDeps> = {}) {
     const { sha256, filename, alt, category, asset, note } = c.req.valid('query');
     const name = nameFor(sha256, type as ContentType);
     const existing = await c.env.MEDIA.head(name);
-    if (existing) return c.json(itemOf(existing, c.env.PUBLIC_BASE_URL), 200);
+    if (existing) return c.json(withAliases(await listAliases(c.env.MEDIA, c.env.PUBLIC_BASE_URL))(itemOf(existing, c.env.PUBLIC_BASE_URL)), 200);
 
     // The asset's newest file until now; this upload supersedes it
     const supersedes = asset ? versionsOf((await listLibrary(c.env.MEDIA, c.env.PUBLIC_BASE_URL)).items, asset)[0]?.name : undefined;
@@ -275,7 +353,7 @@ export function createAdminApp(deps: Partial<AdminDeps> = {}) {
     });
     if (!stored) return c.json({ error: 'conflict', message: 'the file changed while its labels were written; try again' }, 409);
     console.log(JSON.stringify({ msg: 'media labelled', name, by: c.var.email, changes }));
-    return c.json(itemOf(stored, c.env.PUBLIC_BASE_URL), 200);
+    return c.json(withAliases(await listAliases(c.env.MEDIA, c.env.PUBLIC_BASE_URL))(itemOf(stored, c.env.PUBLIC_BASE_URL)), 200);
   });
 
   app.openapi(deleteRoute, async (c) => {
@@ -288,25 +366,91 @@ export function createAdminApp(deps: Partial<AdminDeps> = {}) {
     if (!force && uses.length) {
       return c.json({ error: 'in-use', message: `the deployed site uses it on ${uses.map((u) => u.page).join(', ')}; force to remove anyway` }, 409);
     }
+    const aliases = liveAliasesByTarget(await listAliases(c.env.MEDIA, c.env.PUBLIC_BASE_URL)).get(name) ?? [];
+    if (!force && aliases.length) {
+      return c.json({ error: 'aliased', message: `served by ${aliases.length} alias(es): ${aliases.map((a) => a.alias).join(', ')}; emails may use them; force to remove anyway` }, 409);
+    }
     await c.env.MEDIA.delete(name);
-    console.log(JSON.stringify({ msg: 'media deleted', name, by: c.var.email, force, uses: uses.map((u) => u.page) }));
+    console.log(JSON.stringify({ msg: 'media deleted', name, by: c.var.email, force, uses: uses.map((u) => u.page), aliases: aliases.map((a) => a.alias) }));
     return c.body(null, 204);
+  });
+
+  app.openapi(aliasListRoute, async (c) => {
+    const { target, retired } = c.req.valid('query');
+    const items = (await listAliases(c.env.MEDIA, c.env.PUBLIC_BASE_URL))
+      .filter((a) => (!target || a.target === target) && (retired === 'true' || !a.retiredAt));
+    return c.json({ items }, 200);
+  });
+
+  app.openapi(aliasCreateRoute, async (c) => {
+    const { alias, target, note } = c.req.valid('json');
+    if (extOf(alias) !== extOf(target)) {
+      return c.json({ error: 'extension-mismatch', message: `${alias} must end in .${extOf(target)}, like the file` }, 400);
+    }
+    // An alias already there: this file's (unchanged, 200), another file's, or retired (409)
+    const clash = (object: R2Object) => {
+      const a = aliasOf(object, c.env.PUBLIC_BASE_URL);
+      if (a.retiredAt) return { a, error: 'retired', message: `${alias} was retired ${a.retiredAt} by ${a.retiredBy}; an address is never reused` };
+      if (a.target !== target) return { a, error: 'taken', message: `${alias} is ${a.target}'s alias, made by ${a.createdBy}; an alias never changes` };
+      return { a };
+    };
+    const [existing, file] = await Promise.all([c.env.MEDIA.head(ALIAS_PREFIX + alias), c.env.MEDIA.head(target)]);
+    let stored: R2Object | null = null;
+    if (!existing) {
+      if (!file) return c.json({ error: 'not-found', message: `no file ${target}` }, 404);
+      const customMetadata = storedMetadata({ target, note, createdBy: c.var.email, createdAt: now().toISOString() });
+      // Write-once: R2 stores nothing if the key exists by now, and the one there decides
+      stored = await c.env.MEDIA.put(ALIAS_PREFIX + alias, '', { customMetadata, onlyIf: new Headers({ 'if-none-match': '*' }) });
+    }
+    if (!stored) {
+      const there = existing ?? await c.env.MEDIA.head(ALIAS_PREFIX + alias);
+      if (!there) return c.json({ error: 'conflict', message: 'changed by someone else at the same time; try again' }, 409);
+      const { a, error, message } = clash(there);
+      if (error) return c.json({ error, message }, 409);
+      return c.json(a, 200);
+    }
+    console.log(JSON.stringify({ msg: 'alias created', alias, target, by: c.var.email, note }));
+    return c.json(aliasOf(stored, c.env.PUBLIC_BASE_URL), 201);
+  });
+
+  app.openapi(aliasRetireRoute, async (c) => {
+    const { alias } = c.req.valid('query');
+    const key = ALIAS_PREFIX + alias;
+    const object = await c.env.MEDIA.head(key);
+    if (!object) return c.json({ error: 'not-found', message: `no alias ${alias}` }, 404);
+    if (object.customMetadata?.retiredAt) return c.json(aliasOf(object, c.env.PUBLIC_BASE_URL), 200);
+    // Unconditional: retiring is the only change an alias ever gets, so two at once agree. (An etag
+    // condition would guard nothing anyway: R2's etag is the body's MD5, the same for every alias.)
+    const customMetadata = storedMetadata({ ...object.customMetadata, retiredBy: c.var.email, retiredAt: now().toISOString() });
+    const stored = await c.env.MEDIA.put(key, '', { customMetadata });
+    console.log(JSON.stringify({ msg: 'alias retired', alias, target: object.customMetadata?.target, by: c.var.email }));
+    return c.json(aliasOf(stored, c.env.PUBLIC_BASE_URL), 200);
   });
 
   app.get('/', async (c) => {
     const filter = Filter.safeParse(Object.fromEntries(Object.entries(c.req.query()).filter(([, v]) => v !== '')));
     const f = filter.success ? filter.data : {};
-    const [{ items, truncated }, usage] = await Promise.all([listLibrary(c.env.MEDIA, c.env.PUBLIC_BASE_URL), readUsage(c.env)]);
-    const all = items.map(withUses(usage));
+    const [{ items, truncated }, usage, aliases] = await Promise.all([
+      listLibrary(c.env.MEDIA, c.env.PUBLIC_BASE_URL), readUsage(c.env), listAliases(c.env.MEDIA, c.env.PUBLIC_BASE_URL),
+    ]);
+    const all = items.map(decorate(usage, aliases));
     c.header('content-security-policy', uiCsp(c.env.PUBLIC_BASE_URL));
     return c.html(listPage(all.filter((i) => matches(i, f)), all, f, truncated, usage, c.var.email));
+  });
+
+  app.get('/aliases', async (c) => {
+    const aliases = await listAliases(c.env.MEDIA, c.env.PUBLIC_BASE_URL);
+    c.header('content-security-policy', uiCsp(c.env.PUBLIC_BASE_URL));
+    return c.html(aliasesPage(aliases, c.var.email));
   });
 
   app.get('/files/:name', async (c) => {
     const name = c.req.param('name');
     if (!NAME.test(name)) return c.notFound();
-    const [{ items }, usage] = await Promise.all([listLibrary(c.env.MEDIA, c.env.PUBLIC_BASE_URL), readUsage(c.env)]);
-    const all = items.map(withUses(usage));
+    const [{ items }, usage, aliases] = await Promise.all([
+      listLibrary(c.env.MEDIA, c.env.PUBLIC_BASE_URL), readUsage(c.env), listAliases(c.env.MEDIA, c.env.PUBLIC_BASE_URL),
+    ]);
+    const all = items.map(decorate(usage, aliases));
     const item = all.find((i) => i.name === name);
     if (!item) return c.notFound();
     c.header('content-security-policy', uiCsp(c.env.PUBLIC_BASE_URL));

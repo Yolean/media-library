@@ -12,7 +12,8 @@ export async function listLibrary(bucket: R2Bucket, publicBaseUrl: string): Prom
   const objects: R2Object[] = [];
   let cursor: string | undefined;
   do {
-    const page = await bucket.list({ cursor, limit: 1000, include: ['customMetadata'] });
+    // The delimiter leaves out alias/ (alias.ts) and anything else under a prefix
+    const page = await bucket.list({ cursor, limit: 1000, delimiter: '/', include: ['customMetadata'] });
     objects.push(...page.objects.filter((o) => NAME.test(o.key)));
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor && objects.length < MAX_LIST);

@@ -68,6 +68,15 @@ export const AssetId = z.string().max(64)
 export const Alt = z.string().max(300).describe('Suggested alt text');
 export const Note = z.string().max(300).describe('Where the file came from: source, photographer, rights');
 
+/** A live alias of a file, as the file's metadata lists it (alias.ts has the whole record) */
+export const AliasRef = z.object({
+  alias: z.string(),
+  url: z.string().url(),
+  note: z.string(),
+  createdBy: z.string(),
+  createdAt: z.string(),
+}).openapi('AliasRef');
+
 export const MediaItem = z.object({
   name: MediaName,
   url: z.string().url().describe('The public address to use in the site\'s src attributes'),
@@ -84,6 +93,7 @@ export const MediaItem = z.object({
   uploadedAt: z.string().datetime(),
   updatedBy: z.string().describe('Who last changed the labels; empty if never'),
   updatedAt: z.string().describe('When the labels last changed; empty if never'),
+  aliases: z.array(AliasRef).describe('The aliases that serve it, newest first; retired ones are not listed'),
   uses: z.array(Use).optional().describe('Where the deployed site\'s build uses the file; absent when the site provides no index'),
 }).openapi('MediaItem');
 export type MediaItem = z.infer<typeof MediaItem>;
@@ -133,5 +143,6 @@ export function itemOf(object: R2Object, publicBaseUrl: string): MediaItem {
     uploadedAt: meta.uploadedAt ?? object.uploaded.toISOString(),
     updatedBy: meta.updatedBy ?? '',
     updatedAt: meta.updatedAt ?? '',
+    aliases: [],
   };
 }
