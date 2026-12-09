@@ -340,7 +340,7 @@ describe('aliases', () => {
     const a = (await res.json()) as Alias;
     assert.deepEqual(
       [a.alias, a.url, a.target, a.targetUrl, a.note, a.createdBy, a.retiredAt],
-      ['mejl/2026-12-julhalsning/tavlan.png', 'https://media.example/mejl/2026-12-julhalsning/tavlan.png', target, `https://media.example/${target}`, 'Julhälsning till kunder', 'erica@yolean.com', ''],
+      ['mejl/2026-12-julhalsning/tavlan.png', 'https://media.example/a/mejl/2026-12-julhalsning/tavlan.png', target, `https://media.example/${target}`, 'Julhälsning till kunder', 'erica@yolean.com', ''],
     );
     assert.equal((await make(call, { alias: 'nyhetsbrev/2027-01/tavlan.png', target })).status, 201);
     assert.equal((await make(call, { alias: 'tavlan.png', target })).status, 201, 'one level is enough');
@@ -373,7 +373,7 @@ describe('aliases', () => {
     await upload(bytes(1));
     const target = nameOf(bytes(1));
     for (const alias of ['Mejl/tavlan.png', 'mejl//tavlan.png', '/mejl/tavlan.png', 'mejl/tavlan', 'mejl/tävlan.png', 'mejl/tav lan.png',
-      'mejl/../tavlan.png', 'mejl/-tavlan.png', 'mejl/tavlan.html', 'mejl/tavlan.svg', '0123456789abcdef0123.png', 'a/b/c/d/e/f/g.png', `${'a'.repeat(200)}.png`]) {
+      'mejl/../tavlan.png', 'mejl/-tavlan.png', 'mejl/tavlan.html', 'mejl/tavlan.svg', '0123456789abcdef0123.png', 'a/b/c/d/e/f/g.png', 'a/mejl/tavlan.png', `${'a'.repeat(200)}.png`]) {
       assert.equal((await make(call, { alias, target })).status, 400, alias);
     }
     const ext = await make(call, { alias: 'mejl/tavlan.jpg', target });
@@ -423,10 +423,10 @@ describe('aliases', () => {
     const page = await call('/aliases');
     assert.equal(page.status, 200);
     const text = await page.text();
-    assert.ok(text.includes('https://media.example/mejl/tavlan.png') && text.includes(`/files/${target}`));
+    assert.ok(text.includes('https://media.example/a/mejl/tavlan.png') && text.includes(`/files/${target}`));
     assert.ok(!text.includes('<script>alert') && text.includes('&lt;script&gt;'));
     const file = await (await call(`/files/${target}`)).text();
-    assert.ok(file.includes('<h2>Aliases</h2>') && file.includes('href="https://media.example/mejl/tavlan.png"'));
+    assert.ok(file.includes('<h2>Aliases</h2>') && file.includes('href="https://media.example/a/mejl/tavlan.png"'));
     assert.equal((await call('/aliases', { as: null })).status, 401);
   });
 });

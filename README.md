@@ -81,7 +81,7 @@ metadata per object; the API refuses more.
 
 A file's name is its content hash, which is right for a website's markup but not for an
 address people see, such as an image in an email. An **alias** is a readable address for a
-file, `https://media.example.com/mejl/2026-12-julhalsning/tavlan.jpg`, served with the same
+file, `https://media.example.com/a/mejl/2026-12-julhalsning/tavlan.jpg`, served with the same
 bytes, headers and caching as the file's name. A file can have any number, so each email,
 campaign or partner can get its own address and the request log (below) can count them apart,
 while the file is stored once.
@@ -93,6 +93,10 @@ media-library aliases [<name>]                                                  
 media-library alias rm mejl/2026-12-julhalsning/tavlan.jpg                        # retire it
 ```
 
+- **Under `/a/`**: every alias is served at `/a/<alias>`, and the alias is what follows; file
+  names stay at the root. One prefix keeps aliases apart from files and from anything the Worker
+  may serve later, and is easy to match in logs and in cache or firewall rules. An alias can't
+  itself start with `a/`; the CLI takes an alias as typed, as `/a/<alias>` or as its full URL.
 - **Form**: lowercase letters, digits and dashes, `/` between up to six levels, at most 200
   characters, ending in the file's own extension; never something that looks like a file name.
   No query strings and nothing per recipient: an address per email or campaign looks like what
@@ -124,7 +128,7 @@ Logs indexes its fields (`observability` in `wrangler.jsonc`):
 
 ```json
 { "msg": "media request", "method": "GET", "host": "media.yolean.com",
-  "path": "/mejl/2026-12-julhalsning/tavlan.jpg", "alias": "mejl/2026-12-julhalsning/tavlan.jpg",
+  "path": "/a/mejl/2026-12-julhalsning/tavlan.jpg", "alias": "mejl/2026-12-julhalsning/tavlan.jpg",
   "name": "3fab80933e4cbe1806e0.jpg", "status": 200, "bytes": 48213, "range": false,
   "country": "SE", "referer": "mail.google.com", "agent": "gmail-proxy" }
 ```

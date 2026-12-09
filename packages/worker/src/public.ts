@@ -2,7 +2,7 @@
 // /<sha256 prefix>.<ext> and at their aliases (alias.ts). Nothing here writes, and nothing here
 // needs a login. Every request is logged as one line of counts (requestlog.ts).
 import { createRoute, OpenAPIHono, z } from '@hono/zod-openapi';
-import { AliasPath, extOf, isAlias, resolveAlias } from './alias.ts';
+import { ALIAS_PATH, AliasPath, extOf, isAlias, resolveAlias } from './alias.ts';
 import { type Bindings, IMMUTABLE, MediaName, NAME, TYPE_BY_EXT } from './media.ts';
 import { requestRecord } from './requestlog.ts';
 
@@ -10,15 +10,29 @@ const fileRoute = createRoute({
   operationId: 'getFile',
   method: 'get',
   path: '/{name}',
-  summary: 'A file, by its name or one of its aliases; HEAD, Range (video seeking) and If-None-Match are supported',
-  description: 'An alias may contain "/" (mejl/2026-12-julhalsning/tavlan.jpg) and is served with the same bytes, '
-    + 'headers and caching as the file\'s name. A retired alias answers 404, for good.',
-  request: { params: z.object({ name: z.union([MediaName, AliasPath]) }) },
+  summary: 'A file; HEAD, Range (video seeking) and If-None-Match are supported',
+  request: { params: z.object({ name: MediaName }) },
   responses: {
     200: { description: 'The file' },
     206: { description: 'Part of the file' },
     304: { description: 'Not modified' },
-    404: { description: 'No such file or alias, a retired alias, or an alias whose file was removed' },
+    404: { description: 'No such file' },
+    416: { description: 'Range not satisfiable' },
+  },
+});
+
+const aliasRoute = createRoute({
+  operationId: 'getAlias',
+  method: 'get',
+  path: `/${ALIAS_PATH}{alias}`,
+  summary: 'A file by one of its aliases: the same bytes, headers and caching as its name',
+  description: 'An alias may contain "/" (/a/mejl/2026-12-julhalsning/tavlan.jpg). A retired alias answers 404, for good.',
+  request: { params: z.object({ alias: AliasPath }) },
+  responses: {
+    200: { description: 'The file' },
+    206: { description: 'Part of the file' },
+    304: { description: 'Not modified' },
+    404: { description: 'No such alias, a retired one, or one whose file was removed' },
     416: { description: 'Range not satisfiable' },
   },
 });
@@ -90,16 +104,17 @@ export function createPublicApp() {
   });
   // Documented here, served by the catch-all: a file name is one path segment, an alias may be several
   app.openAPIRegistry.registerPath(fileRoute);
+  app.openAPIRegistry.registerPath(aliasRoute);
 
-  // Every path: a file by its name, or by an alias. The raw path, never decoded, so nothing
-  // percent-encoded can pass for either; both are plain ASCII.
+  // Every path: a file by its name at the root, or by an alias under /a/. The raw path, never
+  // decoded, so nothing percent-encoded can pass for either; both are plain ASCII.
   app.get('*', async (c) => {
     const path = new URL(c.req.url).pathname.slice(1);
     const served: { alias?: string; name?: string } = {};
     if (NAME.test(path) && TYPE_BY_EXT[extOf(path)]) served.name = path;
-    else if (isAlias(path)) {
-      served.alias = path;
-      served.name = (await resolveAlias(c.env.MEDIA, path)) ?? undefined;
+    else if (path.startsWith(ALIAS_PATH) && isAlias(path.slice(ALIAS_PATH.length))) {
+      served.alias = path.slice(ALIAS_PATH.length);
+      served.name = (await resolveAlias(c.env.MEDIA, served.alias)) ?? undefined;
     }
     const res = (served.name && await serveFile(c.env.MEDIA, served.name, c.req.raw)) || notFound();
     if (res.status === 404) delete served.name;

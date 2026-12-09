@@ -68,12 +68,13 @@ describe('public files', () => {
     assert.equal((await get(`/${NAME}`, { 'if-none-match': etag })).status, 304);
   });
 
-  it('serves its OpenAPI document', async () => {
+  it('serves its OpenAPI document, files at the root and aliases under /a/', async () => {
     const { get } = await setup();
     const res = await get('/openapi.json');
     assert.equal(res.status, 200);
     const doc = (await res.json()) as { paths: Record<string, Record<string, { operationId: string }>> };
     assert.equal(doc.paths['/{name}'].get.operationId, 'getFile');
+    assert.equal(doc.paths['/a/{alias}'].get.operationId, 'getAlias');
   });
 
   it('serves nothing but well-formed names of allowed types', async () => {
@@ -89,7 +90,7 @@ describe('aliases', () => {
   it('serves a file at its aliases with the same bytes, headers, etag and caching', async () => {
     const { get } = await setup();
     const direct = await get(`/${NAME}`);
-    for (const path of ['/mejl/2026-12/film.mp4', '/film.mp4']) {
+    for (const path of ['/a/mejl/2026-12/film.mp4', '/a/film.mp4']) {
       const res = await get(path);
       assert.equal(res.status, 200, path);
       assert.equal(res.headers.get('content-type'), 'video/mp4');
@@ -98,16 +99,18 @@ describe('aliases', () => {
       assert.match(res.headers.get('content-security-policy')!, /sandbox/);
       assert.deepEqual(new Uint8Array(await res.arrayBuffer()), BODY);
     }
-    const part = await get('/mejl/2026-12/film.mp4', { range: 'bytes=10-19' });
+    const part = await get('/a/mejl/2026-12/film.mp4', { range: 'bytes=10-19' });
     assert.equal(part.status, 206);
     assert.deepEqual(new Uint8Array(await part.arrayBuffer()), BODY.slice(10, 20));
-    assert.equal((await get('/film.mp4', { 'if-none-match': direct.headers.get('etag')! })).status, 304);
+    assert.equal((await get('/a/film.mp4', { 'if-none-match': direct.headers.get('etag')! })).status, 304);
   });
 
   it('answers 404 for a retired alias, one whose file is gone, one with another type, and anything malformed', async () => {
     const { get } = await setup();
-    for (const path of ['/mejl/fel.mp4', '/mejl/borta.mp4', '/mejl/annan-typ.webm', '/mejl/inget.mp4', '/Mejl/2026-12/film.mp4',
-      '/mejl/2026-12/film.mp4/', '/mejl%2f2026-12%2ffilm.mp4', '/alias/film.mp4']) {
+    for (const path of ['/a/mejl/fel.mp4', '/a/mejl/borta.mp4', '/a/mejl/annan-typ.webm', '/a/mejl/inget.mp4', '/a/Mejl/2026-12/film.mp4',
+      '/a/mejl/2026-12/film.mp4/', '/a/mejl%2f2026-12%2ffilm.mp4', '/alias/film.mp4',
+      // only under /a/: not at the root, not under another prefix, not a file name
+      '/mejl/2026-12/film.mp4', '/film.mp4', '/A/film.mp4', '/b/film.mp4', '/a/', `/a/${NAME}`, '/a%2ffilm.mp4']) {
       assert.equal((await get(path)).status, 404, path);
     }
   });
@@ -117,15 +120,15 @@ describe('the request log', () => {
   it('writes one line per request: the address, the file it served, and counts', async () => {
     const { get } = await setup();
     const lines = await logged(async () => {
-      await (await get('/mejl/2026-12/film.mp4', { referer: 'https://mail.google.com/mail/u/0/#inbox/FMfcgzQXJ', 'user-agent': 'Mozilla/5.0 (Windows NT 5.1; rv:11.0) Gecko Firefox/11.0 (via ggpht.com GoogleImageProxy)' }, 'GET', { country: 'SE', clientTcpRtt: 12 })).arrayBuffer();
+      await (await get('/a/mejl/2026-12/film.mp4', { referer: 'https://mail.google.com/mail/u/0/#inbox/FMfcgzQXJ', 'user-agent': 'Mozilla/5.0 (Windows NT 5.1; rv:11.0) Gecko Firefox/11.0 (via ggpht.com GoogleImageProxy)' }, 'GET', { country: 'SE', clientTcpRtt: 12 })).arrayBuffer();
       await (await get(`/${NAME}`, { range: 'bytes=0-9', 'user-agent': 'Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15 Safari/605.1.15' })).arrayBuffer();
-      await get('/mejl/fel.mp4');
+      await get('/a/mejl/fel.mp4');
       await get('/nothing-here');
     });
     assert.deepEqual(lines, [
-      { msg: 'media request', method: 'GET', host: 'media.example', path: '/mejl/2026-12/film.mp4', alias: 'mejl/2026-12/film.mp4', name: NAME, status: 200, bytes: 100, range: false, country: 'SE', referer: 'mail.google.com', agent: 'gmail-proxy' },
+      { msg: 'media request', method: 'GET', host: 'media.example', path: '/a/mejl/2026-12/film.mp4', alias: 'mejl/2026-12/film.mp4', name: NAME, status: 200, bytes: 100, range: false, country: 'SE', referer: 'mail.google.com', agent: 'gmail-proxy' },
       { msg: 'media request', method: 'GET', host: 'media.example', path: `/${NAME}`, name: NAME, status: 206, bytes: 10, range: true, agent: 'browser' },
-      { msg: 'media request', method: 'GET', host: 'media.example', path: '/mejl/fel.mp4', alias: 'mejl/fel.mp4', status: 404, bytes: 0, range: false, agent: 'none' },
+      { msg: 'media request', method: 'GET', host: 'media.example', path: '/a/mejl/fel.mp4', alias: 'mejl/fel.mp4', status: 404, bytes: 0, range: false, agent: 'none' },
       { msg: 'media request', method: 'GET', host: 'media.example', path: '/nothing-here', status: 404, bytes: 0, range: false, agent: 'none' },
     ]);
   });
@@ -133,18 +136,18 @@ describe('the request log', () => {
   it('records nothing that tells one person from another: no IP, no full User-Agent, no Referer path, no query', async () => {
     const { get } = await setup();
     const ua = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Version/18.1 Safari/604.1';
-    const [line] = await logged(() => get('/film.mp4?utm_source=mejl&rid=x7k7', {
+    const [line] = await logged(() => get('/a/film.mp4?utm_source=mejl&rid=x7k7', {
       'user-agent': ua, referer: 'https://webmail.example/read?id=zq9', 'cf-connecting-ip': '192.0.2.7', 'x-forwarded-for': '192.0.2.7',
     }, 'GET', { country: 'SE', city: 'Göteborg', latitude: '57.7', asn: 1257 }));
     const text = JSON.stringify(line);
     for (const leak of ['192.0.2.7', 'iPhone', 'read?id', 'zq9', 'rid', 'x7k7', 'utm', 'Göteborg', '57.7', '1257']) assert.ok(!text.includes(leak), leak);
-    assert.equal(line.path, '/film.mp4');
+    assert.equal(line.path, '/a/film.mp4');
     assert.equal(line.referer, 'webmail.example');
   });
 
   it('logs HEAD with no bytes', async () => {
     const { get } = await setup();
-    const [line] = await logged(() => get('/film.mp4', {}, 'HEAD'));
+    const [line] = await logged(() => get('/a/film.mp4', {}, 'HEAD'));
     assert.deepEqual([line.method, line.status, line.bytes], ['HEAD', 200, 0]);
   });
 });

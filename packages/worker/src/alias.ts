@@ -1,5 +1,8 @@
 // Aliases: readable, permanent addresses for a library file, such as
-// https://media.yolean.com/mejl/2026-12-julhalsning/tavlan.jpg for 3fab80933e4cbe1806e0.jpg.
+// https://media.yolean.com/a/mejl/2026-12-julhalsning/tavlan.jpg for 3fab80933e4cbe1806e0.jpg.
+// Every alias is under /a/ (ALIAS_PATH), and the alias is what follows it; file names stay at
+// the root. One prefix keeps aliases apart from files and from anything the public Worker may
+// serve later, and makes them easy to tell apart in logs and in cache or firewall rules.
 // Any number of aliases may point to one file, so each email, campaign or partner can get its
 // own address, and the request log (public.ts) can tell them apart, while the bytes are
 // stored once.
@@ -13,7 +16,10 @@
 import { z } from '@hono/zod-openapi';
 import { NAME, TYPE_BY_EXT, TYPES } from './media.ts';
 
+/** Where aliases are stored in the bucket */
 export const ALIAS_PREFIX = 'alias/';
+/** Where the public Worker serves them: https://<media origin>/a/<alias> */
+export const ALIAS_PATH = 'a/';
 export const MAX_ALIAS_LENGTH = 200;
 
 /** Lowercase words and dashes, up to six levels separated by /, ending in an allowed extension */
@@ -22,13 +28,17 @@ const ALIAS = /^(?:[a-z0-9]+(?:-[a-z0-9]+)*\/){0,5}[a-z0-9]+(?:-[a-z0-9]+)*\.([a
 /** The extension of a file name or alias */
 export const extOf = (path: string) => path.slice(path.lastIndexOf('.') + 1);
 
-/** A well-formed alias: never a file name, so the two can't be confused */
+/**
+ * A well-formed alias: never a file name, so the two can't be confused, and never starting with
+ * a/ itself, which would be /a/a/… and almost certainly meant as the address
+ */
 export const isAlias = (path: string) =>
-  path.length <= MAX_ALIAS_LENGTH && ALIAS.test(path) && !NAME.test(path) && extOf(path) in TYPE_BY_EXT;
+  path.length <= MAX_ALIAS_LENGTH && ALIAS.test(path) && !NAME.test(path) && !path.startsWith(ALIAS_PATH) && extOf(path) in TYPE_BY_EXT;
 
 export const AliasPath = z.string().max(MAX_ALIAS_LENGTH).refine(isAlias, {
-  message: `lowercase letters, digits and dashes, / between up to six levels, ending in one of .${Object.values(TYPES).join(', .')}, and not a file name`,
-}).describe('The address after the media origin; it ends in the file\'s extension').openapi({ example: 'mejl/2026-12-julhalsning/tavlan.jpg' });
+  message: `lowercase letters, digits and dashes, / between up to six levels, ending in one of .${Object.values(TYPES).join(', .')}; `
+    + 'not a file name, and without the a/ it is served under',
+}).describe('The address after /a/ on the media origin; it ends in the file\'s extension').openapi({ example: 'mejl/2026-12-julhalsning/tavlan.jpg' });
 
 export const AliasNote = z.string().max(300).describe('What the address is for: the email, campaign or partner');
 
@@ -52,7 +62,7 @@ export function aliasOf(object: R2Object, publicBaseUrl: string): AliasItem {
   const alias = object.key.slice(ALIAS_PREFIX.length);
   return {
     alias,
-    url: `${base(publicBaseUrl)}/${alias}`,
+    url: `${base(publicBaseUrl)}/${ALIAS_PATH}${alias}`,
     target: meta.target ?? '',
     targetUrl: `${base(publicBaseUrl)}/${meta.target ?? ''}`,
     note: meta.note ?? '',

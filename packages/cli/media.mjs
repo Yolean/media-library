@@ -53,7 +53,7 @@ const USAGE = `Usage: ${COMMAND} <command>
   info <name> [--json]              one file's details
   ui                                the address of the read-only view in the browser
   alias <name> <alias> [--note <text>]
-                                    give a file a readable address of its own, e.g.
+                                    give a file a readable address of its own under /a/, e.g.
                                     mejl/2026-12-julhalsning/tavlan.jpg; prints its URL
   aliases [<name>] [--retired] [--json]
                                     aliases, newest first: all, or one file's
@@ -70,7 +70,8 @@ Labels, all optional:
   --asset <id>        a stable id across versions (ncc-logo); uploading with it makes the newest version
   --note <text>       source, photographer, rights
 
-Aliases: lowercase letters, digits and dashes, / between up to six levels, ending in the
+Aliases are served at /a/<alias>; give the alias as typed, as /a/<alias> or as its URL. Form:
+lowercase letters, digits and dashes, / between up to six levels, ending in the
 file's extension. Any number per file; one per email or campaign lets the request log count
 them apart. An alias never points to another file.
 
@@ -154,10 +155,13 @@ const showAlias = (/** @type {Alias} */ a) => [
   ...(a.retiredAt ? [`  retired ${a.retiredAt} by ${a.retiredBy}`] : []),
 ].join('\n');
 
+/** An alias as typed, as its address (/a/…) or as its URL: the alias itself, what follows /a/ */
+const aliasArg = (/** @type {string} */ given) => given.replace(/^https?:\/\/[^/]+\//, '').replace(/^\//, '').replace(/^a\//, '');
+
 /** @param {string} name @param {string} alias @param {string | undefined} note @returns {Promise<{ alias: Alias, created: boolean }>} */
 async function makeAlias(name, alias, note) {
   const res = await api('POST', '/api/v1/aliases', {
-    body: JSON.stringify({ alias, target: name, ...(note ? { note } : {}) }), headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ alias: aliasArg(alias), target: name, ...(note ? { note } : {}) }), headers: { 'content-type': 'application/json' },
   });
   return { alias: /** @type {Alias} */ (await expectOk(res)), created: res.status === 201 };
 }
@@ -242,7 +246,7 @@ async function main(argv) {
     case 'alias': {
       if (args[0] === 'rm') {
         const force = flag(args, '--force');
-        const [, alias] = args;
+        const alias = aliasArg(args[1] ?? '');
         if (!alias) fail(USAGE);
         const user = REFERENCED_BY.find((f) => existsSync(f) && readFileSync(f, 'utf8').includes(alias));
         if (!force && user) fail(`${path.relative(CWD, user)} still uses ${alias}; remove it there first, or pass --force.`);

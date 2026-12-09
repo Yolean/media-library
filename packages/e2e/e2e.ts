@@ -146,14 +146,14 @@ async function main() {
 
   // Aliases, with real R2: write-once through If-None-Match: *, which the fake can only imitate
   const aliasUrl = (await media('alias', uploaded.name, 'mejl/2026-12-e2e/klipp.mp4', '--note', 'e2e')).trim();
-  assert.equal(aliasUrl, `${pub}/mejl/2026-12-e2e/klipp.mp4`);
+  assert.equal(aliasUrl, `${pub}/a/mejl/2026-12-e2e/klipp.mp4`);
   const again = JSON.parse(await media('alias', uploaded.name, 'mejl/2026-12-e2e/klipp.mp4', '--json'));
   assert.equal(again.created, false, 'the same alias again changes nothing');
   await assert.rejects(media('alias', v2.name, 'mejl/2026-12-e2e/klipp.mp4'), /409 taken/);
-  const viaUpload = JSON.parse(await media('upload', v2file, '--alias', 'mejl/2026-12-e2e/v2.mp4', '--json'));
-  assert.equal(viaUpload.alias.url, `${pub}/mejl/2026-12-e2e/v2.mp4`);
+  const viaUpload = JSON.parse(await media('upload', v2file, '--alias', '/a/mejl/2026-12-e2e/v2.mp4', '--json'));
+  assert.equal(viaUpload.alias.url, `${pub}/a/mejl/2026-12-e2e/v2.mp4`);
   await media('alias', v2.name, 'mejl/2026-12-e2e/retired.mp4');
-  await media('alias', 'rm', 'mejl/2026-12-e2e/retired.mp4');
+  await media('alias', 'rm', `${pub}/a/mejl/2026-12-e2e/retired.mp4`); // as copied from an email
   await assert.rejects(media('alias', v2.name, 'mejl/2026-12-e2e/retired.mp4'), /409 retired/);
   assert.deepEqual(JSON.parse(await media('info', uploaded.name, '--json')).aliases.map((a: { alias: string }) => a.alias), ['mejl/2026-12-e2e/klipp.mp4']);
   assert.equal(JSON.parse(await media('ls', '--json')).items.length, 2, 'aliases are not files');
@@ -168,7 +168,8 @@ async function main() {
   assert.equal(viaAlias.headers.get('cache-control'), 'public, max-age=31536000, immutable');
   assert.deepEqual(Buffer.from(await viaAlias.arrayBuffer()), bytes);
   assert.equal((await fetch(aliasUrl, { headers: { range: 'bytes=100-199' } })).status, 206);
-  assert.equal((await fetch(`${pub}/mejl/2026-12-e2e/retired.mp4`)).status, 404);
+  assert.equal((await fetch(`${pub}/a/mejl/2026-12-e2e/retired.mp4`)).status, 404);
+  assert.equal((await fetch(`${pub}/mejl/2026-12-e2e/klipp.mp4`)).status, 404, 'aliases only under /a/');
   console.log('public: aliases served, retired one 404');
   // The label change kept the bytes the public Worker serves
   assert.deepEqual(Buffer.from(await (await fetch(uploaded.url)).arrayBuffer()), bytes);
